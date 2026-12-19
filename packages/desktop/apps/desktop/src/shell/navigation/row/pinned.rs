@@ -5,7 +5,7 @@ use opencode_kit::servers::ServerKey;
 use opencode_ui::palette::Pal;
 use rune::{El, col, el, row};
 
-use super::{AgeBucket, Design, LINE_GAP, Shown};
+use super::{AgeBucket, Design, LINE_GAP, Shown, slot_age_el};
 use crate::App;
 
 /// One pinned row's details: its design under no project or server heading, and what its second
@@ -38,12 +38,17 @@ impl<'a> PinDetails<'a> {
         let age = self.age.map(AgeBucket::format);
         match self.design.second_line(p, self.project, self.server.as_deref(), age.as_deref(), meta) {
             // Matches `TabNavItem` (`pinned-area.tsx:545-565`, `tab-nav.css:1-8`): 20×20 slot 4 pt from end.
-            None => item
-                .h(28.0)
-                .center_y()
-                .child(title)
-                .children(draft)
-                .children(mark.map(|m| el().key("status").size(20.0, 20.0).center().child(m))),
+            // Time alone on row: with nothing else there the age takes the slot, ending where it does.
+            None => {
+                let slot_age = self.design.slot_age(age.as_deref(), mark.is_some() || draft.is_some());
+                item.h(28.0)
+                    .center_y()
+                    .child(title)
+                    .children(draft)
+                    .children(mark.map(|m| el().key("status").size(20.0, 20.0).center().child(m)))
+                    // Ending where a 16 pt icon centred in the slot would, as on Recent's rows.
+                    .children(slot_age.map(|a| slot_age_el(a, 16.0, meta).key("status").mr(2.0)))
+            }
             Some(line2) => {
                 let line1 = row()
                     .key("line1")
