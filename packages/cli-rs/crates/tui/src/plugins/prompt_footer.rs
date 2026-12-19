@@ -40,6 +40,14 @@ const COST: &str = "session.footer_cost";
 const INDICATOR: &str = "indicator";
 /// What the host answers with the surface a subagent's strip draws on, where the footer mounts on a child.
 pub(crate) const STRIP_SURFACE: &str = "session.child_strip_surface";
+/// What the host answers with whether Quiet's live line counts the background work above the prompt.
+pub(crate) const QUIET: &str = "session.quiet";
+/// What the host answers, `session.away.<id>`, with whether the reader scrolled the session's transcript up from Quiet's
+/// live line, so the footer shows the pill in its place.
+pub(crate) const AWAY: &str = "session.away.";
+/// What the host answers, `session.quiet_status.<id>`, with Quiet's settled action label when running with no
+/// background work, so the footer reserves width for the host-rendered pill while scrolled away.
+pub(crate) const STATUS: &str = "session.quiet_status.";
 /// The section in the sidebar that shows the usage the indicator would repeat.
 const CONTEXT: &str = "opencode.sidebar.context";
 
@@ -131,6 +139,13 @@ struct Footer {
     printed: sidebar_context::Model,
     width: u16,
     hints: bool,
+    quiet: bool,
+    /// The session is a subagent's, once its info is read.
+    child: Option<bool>,
+    /// What the host answers whether the reader scrolled Quiet's line away under, `session.away.<id>`.
+    away: String,
+    /// What the host answers Quiet's settled running label under, `session.quiet_status.<id>`.
+    status_key: String,
     shown: Option<Model>,
 }
 
@@ -147,6 +162,12 @@ struct Model {
     keys: Keys,
     /// `prompt.hints`: whether the agent and command shortcuts show.
     hints: bool,
+    /// Quiet's own prompt: reserve the pill's width while the host renders it with Living 3×3.
+    quiet: bool,
+    /// Quiet's live line counts the background work above the prompt, so the footer leaves out its pill.
+    hidden: bool,
+    /// Quiet's settled running label when scrolled away with no background work (width reservation only).
+    status_label: Option<String>,
     /// The session pane owns the input; the hints read as disabled while a right pane has it.
     interactive: bool,
     /// The prompt is the home screen's, whose hints show by the terminal's width alone.
@@ -231,12 +252,32 @@ impl Footer {
         }
         if fresh || changed.local {
             self.hints = read.setting("prompt.hints").and_then(|value| value.as_bool()) != Some(false);
+            self.quiet = read.setting(QUIET) == Some(serde_json::Value::Bool(true));
         }
+        // A session's parent never changes, so its info is read once it is there.
+        if self.child.is_none() {
+            let session = input.session_id.as_deref().and_then(|session| read.session(session));
+            self.child = session.map(|session| session.info.parent_id.is_some());
+        }
+        let child = self.child.unwrap_or(false);
+        // In Quiet, both root prompts and child strips host the pill natively and count the work as the live line does.
+        // The transcript wakes the footer alone as the reader scrolls Quiet's line away and back while work runs.
+        let quiet = self.quiet;
         if let Some(session) = &input.session_id {
             let last = self.last.get_or_insert_with(|| Last::new(session));
-            self.printed = last.update(read, changed, fresh);
+            // Quiet coming or going counts the work again.
+            let recount = std::mem::replace(&mut last.quiet, quiet) != quiet;
+            self.printed = last.update(read, changed, fresh || recount);
         }
         let last = self.last.as_ref();
+        let hidden = if quiet && let Some(session) = input.session_id.as_deref() {
+            if self.away.is_empty() {
+                self.away = format!("{AWAY}{session}");
+            }
+            read.setting(&self.away) != Some(serde_json::Value::Bool(true))
+        } else {
+            false
+        };
         let model = Model {
             prompt: input.prompt.unwrap_or(PromptInput { shell: false, show_details: true }),
             width: self.width,
@@ -248,12 +289,22 @@ impl Footer {
             // A key read costs, and the footer reads them with each change batch.
             keys: Keys { agents: read.shortcut("agent.cycle"), commands: read.shortcut("command.palette.show") },
             // A read-only child's strip keeps only its numbers; its keys sit beside them.
-            hints: self.hints
-                && !input
-                    .session_id
-                    .as_deref()
-                    .and_then(|session| read.session(session))
-                    .is_some_and(|session| session.info.parent_id.is_some()),
+            hints: self.hints && !child,
+            quiet,
+            // In Quiet the pill shows only while scrolled away (on both root prompts and child strips).
+            hidden,
+            status_label: if quiet
+                && !hidden
+                && last.is_none_or(|last| last.running + last.scripts + last.shells == 0)
+                && let Some(session) = input.session_id.as_deref()
+            {
+                if self.status_key.is_empty() {
+                    self.status_key = format!("{STATUS}{session}");
+                }
+                read.setting(&self.status_key).and_then(|value| value.as_str().map(str::to_owned))
+            } else {
+                None
+            },
             interactive: read.interactive(),
             home: input.session_id.is_none(),
             sidebar: input.session_id.as_ref().is_some_and(|session| sidebars.borrow().contains(session))
@@ -301,9 +352,11 @@ fn view(model: &Model, session: &str) -> Node {
     }
     let plural = |count: usize, what: &str| format!("{count} {what}{}", if count == 1 { "" } else { "s" });
     // One pill for the most pressing live work, which opens the session popup on its tab:
-    // subagents (`⠋ 3 working`), else scripts, else shells. The popup's tabs count the rest.
+    // subagents (`⠋ 3 agents`, every one working below), else scripts, else shells. The popup's tabs count the rest.
+    // In Quiet the live line above the prompt counts them instead, while the reader has it in view.
     let pill = match (model.subagents, model.scripts, model.shells) {
-        (1.., _, _) => Some((format!("{} working", model.subagents), "subagents")),
+        _ if model.hidden => None,
+        (1.., _, _) => Some((plural(model.subagents, "agent"), "subagents")),
         (0, 1.., _) => Some((plural(model.scripts, "script"), "scripts")),
         (0, 0, 1..) => Some((plural(model.shells, "shell"), "shell")),
         _ => None,
@@ -316,7 +369,11 @@ fn view(model: &Model, session: &str) -> Node {
     let commands = model.keys.commands.as_ref().filter(|_| model.hints);
     let hint_width = commands.map_or(0, |key| format!("{key} commands").width());
     // The pill: the spinner's cell and the one-cell gap its empty label keeps, then the label.
-    let live_width = pill.as_ref().map_or(0, |(label, _)| 2 + label.width());
+    let live_width = pill
+        .as_ref()
+        .map(|(label, _)| 2 + string_width(label))
+        .or_else(|| model.status_label.as_ref().map(|label| 2 + string_width(label)))
+        .unwrap_or(0);
     let budget = room(model.width).saturating_sub(if live_width > 0 { live_width + 2 } else { 0 });
     let hint_fits = commands.is_some() && hint_width <= budget;
     let usage_room = if hint_fits { budget.saturating_sub(hint_width + 2) } else { budget };
@@ -333,7 +390,7 @@ fn view(model: &Model, session: &str) -> Node {
             text(vec![span])
         }
     };
-    let busy = model.goal.is_some() || pill.is_some() || usage;
+    let busy = model.goal.is_some() || pill.is_some() || model.status_label.is_some() || usage;
     // The agents hint shows while nothing else does, and goes before the palette hint.
     let agents = model.keys.agents.as_ref();
     let agents_width = agents.map_or(0, |key| format!("{key} agents").width());
@@ -342,11 +399,10 @@ fn view(model: &Model, session: &str) -> Node {
     let shrink = !busy || !(details && usage);
     if busy {
         let mut status = Vec::new();
-        if let Some((label, tab)) = &pill {
-            // The glyph is the host's spinner, in the low frames the host gives this footer (`Host::spinner_frames`). It
-            // turns on the standard cadence while it shows, holds still with the thread's animations switch, and goes
-            // once nothing runs, so an idle footer keeps no timer. Its empty label keeps exactly one cell after the
-            // glyph, the gap before `3 working`. A click opens the popup on the pill's tab; `↓` opens it too.
+        // In Quiet, the host (`prompt::editor` or `subagents::chrome`) renders the pill with Living 3×3 right before this slot, so skip the
+        // Braille node here while keeping its `live_width` reservation above.
+        let inline_pill = pill.as_ref().filter(|_| !model.quiet);
+        if let Some((label, tab)) = inline_pill {
             let label = text(vec![Span::new(label.clone())]).fg("text.muted").hover_fg("text.base");
             status.push(
                 Node::row(vec![Node::spinner(""), label])
@@ -355,12 +411,12 @@ fn view(model: &Model, session: &str) -> Node {
             );
         }
         if let Some(goal) = &model.goal {
-            if pill.is_some() {
+            if inline_pill.is_some() {
                 status.push(text(vec![Span::new(separator).fg("text.muted")]));
             }
             status.push(goal::status(session, goal));
         }
-        let lead = if pill.is_some() || model.goal.is_some() { separator } else { "" };
+        let lead = if inline_pill.is_some() || model.goal.is_some() { separator } else { "" };
         if details && usage {
             if !lead.is_empty() {
                 status.push(text(vec![Span::new(lead).fg("text.muted")]));
@@ -395,14 +451,16 @@ fn view(model: &Model, session: &str) -> Node {
                 status.push(tip(words(snapshot), model.width));
             }
         }
-        children.push(Node::row(status).layout(Layout::default().shrink(shrink).min_width(0)));
+        if !status.is_empty() {
+            children.push(Node::row(status).layout(Layout::default().shrink(shrink).min_width(0)));
+        }
     } else if let Some(key) = agents.filter(|_| details && if model.home { shortcuts } else { agents_fit }) {
         children.push(hint(key, "agents"));
     }
     if let Some(key) = commands.filter(|_| details && shortcuts) {
         children.push(hint(key, "commands"));
     }
-    root(busy && shrink, children)
+    if children.is_empty() && model.quiet { hidden(ROOT) } else { root(busy && shrink, children) }
 }
 
 /// How much the indicator shows: each level adds to the ones before it.
